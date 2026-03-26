@@ -1,13 +1,127 @@
 #pragma once
 
+/*
+ * Platform abstraction for CUDA and HIP (ROCm).
+ *
+ * On CUDA: uses the CUDA Driver API directly (cuda.h).
+ * On HIP:  maps CUDA types/functions to HIP equivalents via typedefs and macros,
+ *          so all other .c files compile unmodified on both platforms.
+ *
+ * HIP support tested on gfx1201 (RX 9070) with ROCm 7.2.
+ */
+
+#ifdef __HIP_PLATFORM_AMD__
+
+/* ============================================================
+ * HIP / ROCm backend
+ * ============================================================ */
+
+#include <hip/hip_runtime.h>
+
+/* --- Type mappings ---
+ * CUdeviceptr: CUDA uses unsigned long long, HIP uses void*.
+ * We keep unsigned long long so upstream arithmetic (ptr + offset) compiles.
+ * Wrapper macros cast to void* when calling HIP APIs.
+ */
+typedef unsigned long long CUdeviceptr;
+#define CUmemGenericAllocationHandle hipMemGenericAllocationHandle_t
+#define CUresult                     hipError_t
+#define CUcontext                    hipCtx_t
+#define CUdevice                     hipDevice_t
+#define CUstream                     hipStream_t
+
+typedef int cudaError_t;
+typedef hipStream_t cudaStream_t;
+
+/* --- Constant mappings ---
+ * NOTE: numeric values differ! CUDA PINNED=0x2, HIP PINNED=0x1, etc.
+ * The #defines handle this transparently.
+ */
+#define CUDA_SUCCESS                         hipSuccess
+#define CUDA_ERROR_OUT_OF_MEMORY             hipErrorOutOfMemory
+
+#define CUmemAllocationProp                  hipMemAllocationProp
+#define CUmemAccessDesc                      hipMemAccessDesc
+
+#define CU_MEM_ALLOCATION_TYPE_PINNED        hipMemAllocationTypePinned
+#define CU_MEM_LOCATION_TYPE_DEVICE          hipMemLocationTypeDevice
+#define CU_MEM_ACCESS_FLAGS_PROT_READWRITE   hipMemAccessFlagsProtReadWrite
+
+/* --- Function mappings ---
+ * cuMemAddressReserve: output pointer (CUdeviceptr*) needs type-safe wrapper
+ * to avoid writing void* into unsigned long long slot via aliasing.
+ */
+static inline hipError_t _hip_MemAddressReserve(CUdeviceptr *ptr, size_t size,
+                                                 size_t alignment, CUdeviceptr addr,
+                                                 unsigned long long flags) {
+    void *vptr = NULL;
+    hipError_t err = hipMemAddressReserve(&vptr, size, alignment,
+                                           (void *)(uintptr_t)addr, flags);
+    if (err == hipSuccess) {
+        *ptr = (CUdeviceptr)(uintptr_t)vptr;
+    }
+    return err;
+}
+#define cuMemAddressReserve _hip_MemAddressReserve
+
+/* VMM functions taking CUdeviceptr by value — cast to void* */
+#define cuMemMap(ptr, size, offset, handle, flags) \
+    hipMemMap((void *)(uintptr_t)(ptr), (size), (offset), (handle), (flags))
+
+#define cuMemUnmap(ptr, size) \
+    hipMemUnmap((void *)(uintptr_t)(ptr), (size))
+
+#define cuMemSetAccess(ptr, size, desc, count) \
+    hipMemSetAccess((void *)(uintptr_t)(ptr), (size), (desc), (count))
+
+#define cuMemAddressFree(ptr, size) \
+    hipMemAddressFree((void *)(uintptr_t)(ptr), (size))
+
+/* VMM functions with matching signatures */
+#define cuMemCreate              hipMemCreate
+#define cuMemRelease             hipMemRelease
+
+/* Memory info */
+#define cuMemGetInfo             hipMemGetInfo
+
+/* Host-pinned memory (HIP requires extra flags arg) */
+#define cuMemAllocHost(pp, size) hipHostMalloc((pp), (size), 0)
+#define cuMemFreeHost            hipHostFree
+
+/* Context/device management */
+#define cuCtxSynchronize         hipDeviceSynchronize
+#define cuDeviceGet              hipDeviceGet
+#define cuDeviceTotalMem         hipDeviceTotalMem
+#define cuDevicePrimaryCtxRetain hipDevicePrimaryCtxRetain
+#define cuCtxSetCurrent          hipCtxSetCurrent
+#define cuDeviceGetName          hipDeviceGetName
+
+/* Error string: CUDA uses output param, HIP returns directly */
+static inline hipError_t _hip_GetErrorString(hipError_t err, const char **desc) {
+    *desc = hipGetErrorString(err);
+    return hipSuccess;
+}
+#define cuGetErrorString _hip_GetErrorString
+
+#else
+
+/* ============================================================
+ * CUDA backend (original)
+ * ============================================================ */
+
 #include <cuda.h>
 
 /* NOTE: cuda_runtime.h is banned here. Always use the driver APIs.
  * Add duck-types here.
  */
-
 typedef int cudaError_t;
 typedef struct CUstream_st *cudaStream_t;
+
+#endif /* __HIP_PLATFORM_AMD__ */
+
+/* ============================================================
+ * Shared code (platform-independent)
+ * ============================================================ */
 
 #include <string.h>
 #include <stdio.h>
